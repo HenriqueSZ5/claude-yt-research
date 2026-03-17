@@ -7,6 +7,7 @@ import argparse
 import json
 import asyncio
 import os
+import re
 import time
 from pathlib import Path
 
@@ -16,6 +17,64 @@ for pkg, import_name in [("yt-dlp", "yt_dlp"), ("notebooklm-py", "notebooklm")]:
         __import__(import_name)
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", pkg, "-q"])
+
+
+def is_youtube_url(text):
+    """Check if the text is a YouTube URL."""
+    pattern = r'(https?://)?(www\.)?(youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)'
+    return bool(re.search(pattern, text))
+
+
+def extract_youtube_urls(text):
+    """Extract all YouTube URLs from text."""
+    pattern = r'https?://(?:www\.)?(?:youtube\.com/watch\?v=[\w-]+(?:&\S*)?|youtu\.be/[\w-]+|youtube\.com/shorts/[\w-]+)'
+    return re.findall(pattern, text)
+
+
+def get_video_metadata(urls):
+    """Fetch metadata for given YouTube URLs using yt-dlp."""
+    videos = []
+    for url in urls:
+        # Clean URL - remove extra params after video ID for cleaner processing
+        clean_url = re.sub(r'(&(?:authuser|feature|si)=\S*)', '', url)
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "yt_dlp", "--dump-json", "--no-download", clean_url],
+                capture_output=True, text=True, timeout=60
+            )
+            if result.returncode == 0:
+                data = json.loads(result.stdout)
+                videos.append({
+                    "title": data.get("title", "Unknown"),
+                    "channel": data.get("channel", data.get("uploader", "Unknown")),
+                    "url": clean_url,
+                    "view_count": data.get("view_count", 0),
+                    "duration": data.get("duration", 0),
+                    "upload_date": data.get("upload_date", ""),
+                    "channel_follower_count": data.get("channel_follower_count", 0),
+                    "engagement_ratio": 0,
+                })
+                print(json.dumps({"status": "metadata_fetched", "title": data.get("title")}), file=sys.stderr)
+            else:
+                # Still add with minimal info so it gets sent to NotebookLM
+                videos.append({
+                    "title": f"Video: {clean_url}",
+                    "channel": "Unknown",
+                    "url": clean_url,
+                    "view_count": 0,
+                    "duration": 0,
+                })
+                print(json.dumps({"status": "metadata_fallback", "url": clean_url}), file=sys.stderr)
+        except Exception as e:
+            videos.append({
+                "title": f"Video: {clean_url}",
+                "channel": "Unknown",
+                "url": clean_url,
+                "view_count": 0,
+                "duration": 0,
+            })
+            print(json.dumps({"status": "metadata_error", "url": clean_url, "error": str(e)}), file=sys.stderr)
+    return videos
 
 
 def search_youtube(query, count, months):
@@ -265,27 +324,49 @@ async def generate_deliverable(notebook_id, deliverable_type, topic, output_dir)
 async def async_main(args):
     output = {"topic": args.topic, "stages": {}}
 
-    # Stage 1: Search YouTube
-    print(json.dumps({"stage": "search", "status": "starting"}), file=sys.stderr)
-    videos = search_youtube(args.topic, args.search_count, args.months)
-    output["stages"]["search"] = {"total_found": len(videos)}
-    print(json.dumps({"stage": "search", "status": "done", "count": len(videos)}), file=sys.stderr)
+    # Check if topic contains YouTube URLs (direct link mode)
+    urls = extract_youtube_urls(args.topic) + (args.urls or [])
 
-    if not videos:
-        output["error"] = "No videos found for this topic"
-        json.dump(output, sys.stdout, ensure_ascii=False, indent=2)
-        return
+    if urls:
+        # Direct URL mode — skip search and select
+        output["mode"] = "direct_url"
+        print(json.dumps({"stage": "metadata", "status": "starting", "url_count": len(urls)}), file=sys.stderr)
+        selected = get_video_metadata(urls)
+        output["stages"]["metadata"] = {
+            "video_count": len(selected),
+            "videos": [{"title": v["title"], "channel": v["channel"], "url": v["url"],
+                         "views": v.get("view_count"), "engagement": v.get("engagement_ratio")}
+                        for v in selected]
+        }
+        print(json.dumps({"stage": "metadata", "status": "done", "count": len(selected)}), file=sys.stderr)
 
-    # Stage 2: Auto-select best videos
-    print(json.dumps({"stage": "select", "status": "starting"}), file=sys.stderr)
-    selected = auto_select_videos(videos, min_count=args.min_videos, max_count=args.max_videos)
-    output["stages"]["select"] = {
-        "selected_count": len(selected),
-        "videos": [{"title": v["title"], "channel": v["channel"], "url": v["url"],
-                     "views": v.get("view_count"), "engagement": v.get("engagement_ratio")}
-                    for v in selected]
-    }
-    print(json.dumps({"stage": "select", "status": "done", "count": len(selected)}), file=sys.stderr)
+        # Derive topic from video title if topic is just a URL
+        if is_youtube_url(args.topic) and selected and selected[0]["title"] != f"Video: {urls[0]}":
+            args.topic = selected[0]["title"]
+            output["topic"] = args.topic
+    else:
+        # Standard mode — search and select
+        # Stage 1: Search YouTube
+        print(json.dumps({"stage": "search", "status": "starting"}), file=sys.stderr)
+        videos = search_youtube(args.topic, args.search_count, args.months)
+        output["stages"]["search"] = {"total_found": len(videos)}
+        print(json.dumps({"stage": "search", "status": "done", "count": len(videos)}), file=sys.stderr)
+
+        if not videos:
+            output["error"] = "No videos found for this topic"
+            json.dump(output, sys.stdout, ensure_ascii=False, indent=2)
+            return
+
+        # Stage 2: Auto-select best videos
+        print(json.dumps({"stage": "select", "status": "starting"}), file=sys.stderr)
+        selected = auto_select_videos(videos, min_count=args.min_videos, max_count=args.max_videos)
+        output["stages"]["select"] = {
+            "selected_count": len(selected),
+            "videos": [{"title": v["title"], "channel": v["channel"], "url": v["url"],
+                         "views": v.get("view_count"), "engagement": v.get("engagement_ratio")}
+                        for v in selected]
+        }
+        print(json.dumps({"stage": "select", "status": "done", "count": len(selected)}), file=sys.stderr)
 
     # Stage 3: Create NotebookLM notebook and add sources
     print(json.dumps({"stage": "notebook", "status": "starting"}), file=sys.stderr)
@@ -321,7 +402,8 @@ async def async_main(args):
 
 def main():
     parser = argparse.ArgumentParser(description="YouTube Research Pipeline")
-    parser.add_argument("topic", help="Research topic to search for")
+    parser.add_argument("topic", help="Research topic or YouTube URL")
+    parser.add_argument("--urls", nargs="*", default=None, help="Additional YouTube URLs to add directly (skips search)")
     parser.add_argument("--search-count", type=int, default=20, help="Number of YouTube results to fetch (default: 20)")
     parser.add_argument("--months", type=int, default=6, help="Filter to videos from last N months (default: 6)")
     parser.add_argument("--min-videos", type=int, default=5, help="Minimum videos to select (default: 5)")
